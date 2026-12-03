@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2](https://github.com/anthonyangel/next-price-checker/compare/v1.4.1...v1.4.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* Next brand pages not detected as catalog pages ([#61](https://github.com/anthonyangel/next-price-checker/issues/61)) ([6202bba](https://github.com/anthonyangel/next-price-checker/commit/6202bbaaf909e6d4767f28a6abf41653003bd09b))
+
 ## [1.4.1](https://github.com/anthonyangel/next-price-checker/compare/v1.4.0...v1.4.1) (2026-09-16)
 
 
