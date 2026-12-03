@@ -37,6 +37,11 @@ describe('NextRetailer', () => {
       expect(next.isCatalogPage(new URL('https://www.next.co.uk/shop/gender-women'))).toBe(true);
     });
 
+    it('returns true for /brands paths', () => {
+      expect(next.isCatalogPage(new URL('https://www.next.co.uk/brands/asics'))).toBe(true);
+      expect(next.isCatalogPage(new URL('https://www.next.co.il/en/brands/asics'))).toBe(true);
+    });
+
     it('returns false for product paths', () => {
       expect(next.isCatalogPage(new URL('https://www.next.co.uk/style/su620384/f30002'))).toBe(
         false
