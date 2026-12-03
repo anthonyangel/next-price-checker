@@ -16,12 +16,12 @@ export class NextRetailer extends AbstractRetailer {
   readonly sites: Record<string, RetailerSite> = {
     uk: {
       hostnames: ['www.next.co.uk'],
-      catalogPathPattern: /\/shop/,
+      catalogPathPattern: /\/(shop|brands)\//,
     },
     il: {
       hostnames: ['www.next.co.il'],
       pathPrefix: '/en',
-      catalogPathPattern: /\/shop/,
+      catalogPathPattern: /\/(shop|brands)\//,
     },
   };
 

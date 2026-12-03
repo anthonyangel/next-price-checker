@@ -331,27 +331,38 @@ async function checkTabState(tabId: number): Promise<'ready' | 'blocked' | 'chal
 
 /**
  * Injected into a browser tab via chrome.scripting.executeScript.
- * Fetches each product URL same-origin and extracts the price from JSON-LD.
- * Must be self-contained — cannot reference external modules.
+ * Fetches each product URL same-origin and extracts its price.
+ * Must be self-contained — cannot reference external modules, so the
+ * extraction strategies below are deliberately kept in lockstep with
+ * providers/nextPageScraper.ts's extractPriceFromHtml. If you change one,
+ * change the other — a page that only has one of JSON-LD / __NEXT_DATA__ /
+ * meta tags (observed in practice) will silently miss its price otherwise.
  */
 async function injectedFetchAndParsePrices(urls: string[]): Promise<Record<string, number | null>> {
   const results: Record<string, number | null> = {};
 
-  /** Extract JSON-LD Product price from raw HTML string. */
-  function extractJsonLdPrice(html: string): number | null {
+  /** Extract price from raw HTML using structured data strategies. */
+  function extractPriceFromHtml(html: string): number | null {
+    const jsonLdPrice = extractFromJsonLd(html);
+    if (jsonLdPrice !== null) return jsonLdPrice;
+
+    const nextDataPrice = extractFromNextData(html);
+    if (nextDataPrice !== null) return nextDataPrice;
+
+    const metaPrice = extractFromMetaTags(html);
+    if (metaPrice !== null) return metaPrice;
+
+    return null;
+  }
+
+  /** Extract price from JSON-LD Product/IndividualProduct schema. */
+  function extractFromJsonLd(html: string): number | null {
     const jsonLdRe = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
     let m;
     while ((m = jsonLdRe.exec(html)) !== null) {
       try {
-        const data = JSON.parse(m[1]);
-        if (data?.['@type'] === 'Product' && data?.offers) {
-          const offers = Array.isArray(data.offers) ? data.offers[0] : data.offers;
-          const raw = offers?.lowPrice ?? offers?.price;
-          if (raw !== undefined && raw !== null) {
-            const num = typeof raw === 'number' ? raw : parseFloat(String(raw));
-            if (!isNaN(num) && num > 0) return num;
-          }
-        }
+        const price = extractPriceFromLdJson(JSON.parse(m[1]));
+        if (price !== null) return price;
       } catch {
         // skip malformed JSON
       }
@@ -359,32 +370,154 @@ async function injectedFetchAndParsePrices(urls: string[]): Promise<Record<strin
     return null;
   }
 
+  /** Recursively search JSON-LD data for a Product with offers.price. */
+  function extractPriceFromLdJson(data: unknown): number | null {
+    if (!data || typeof data !== 'object') return null;
+
+    if (Array.isArray(data)) {
+      for (const item of data) {
+        const price = extractPriceFromLdJson(item);
+        if (price !== null) return price;
+      }
+      return null;
+    }
+
+    const obj = data as Record<string, unknown>;
+    if (obj['@type'] === 'Product' || obj['@type'] === 'IndividualProduct') {
+      const offers = obj['offers'];
+      if (offers && typeof offers === 'object') {
+        const price = extractPriceFromOffers(offers);
+        if (price !== null) return price;
+      }
+    }
+
+    if (obj['@graph'] && Array.isArray(obj['@graph'])) {
+      return extractPriceFromLdJson(obj['@graph']);
+    }
+
+    return null;
+  }
+
+  /** Extract numeric price from an Offers object or array. */
+  function extractPriceFromOffers(offers: unknown): number | null {
+    if (Array.isArray(offers)) {
+      for (const offer of offers) {
+        const price = extractPriceFromOffers(offer);
+        if (price !== null) return price;
+      }
+      return null;
+    }
+
+    if (offers && typeof offers === 'object') {
+      const obj = offers as Record<string, unknown>;
+      for (const key of ['lowPrice', 'price']) {
+        const val = obj[key];
+        if (val !== undefined && val !== null) {
+          const num = typeof val === 'number' ? val : parseFloat(String(val));
+          if (!isNaN(num) && num > 0) return num;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Extract price from __NEXT_DATA__ JSON embedded in the page. */
+  function extractFromNextData(html: string): number | null {
+    const nextDataMatch = html.match(
+      /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/
+    );
+    if (!nextDataMatch) return null;
+
+    try {
+      const data = JSON.parse(nextDataMatch[1]);
+      const pageProps = data?.props?.pageProps;
+      if (!pageProps) return null;
+      return findPriceInObject(pageProps, 0);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Coerce a price-field value to a number (plain, currency-prefixed, or {minPrice} range). */
+  function coercePriceValue(val: unknown): number | null {
+    if (typeof val === 'number') {
+      return val > 0 ? val : null;
+    }
+    if (typeof val === 'string') {
+      const num = parseFloat(val.replace(/[^\d.]/g, ''));
+      return !isNaN(num) && num > 0 ? num : null;
+    }
+    if (val && typeof val === 'object') {
+      const range = (val as Record<string, unknown>).minPrice;
+      if (typeof range === 'number' && range > 0) return range;
+    }
+    return null;
+  }
+
+  /** Recursively search an object for price-like fields. Max depth to avoid cycles. */
+  function findPriceInObject(obj: unknown, depth: number): number | null {
+    if (depth > 6 || !obj || typeof obj !== 'object') return null;
+
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        const price = findPriceInObject(item, depth + 1);
+        if (price !== null) return price;
+      }
+      return null;
+    }
+
+    const record = obj as Record<string, unknown>;
+
+    for (const key of ['salePrice', 'sale_price', 'currentPrice', 'price', 'Price']) {
+      const price = coercePriceValue(record[key]);
+      if (price !== null) return price;
+    }
+
+    for (const [key, val] of Object.entries(record)) {
+      if (key.startsWith('_') || key === 'buildId') continue;
+      if (typeof val === 'object' && val !== null) {
+        const price = findPriceInObject(val, depth + 1);
+        if (price !== null) return price;
+      }
+    }
+
+    return null;
+  }
+
+  /** Extract price from OpenGraph or product meta tags. */
+  function extractFromMetaTags(html: string): number | null {
+    const metaPattern =
+      /<meta[^>]*(?:property|name)=["'](?:product:price:amount|og:price:amount)["'][^>]*content=["']([^"']+)["']/i;
+    const match = html.match(metaPattern);
+    if (match) {
+      const num = parseFloat(match[1]);
+      if (!isNaN(num) && num > 0) return num;
+    }
+
+    const metaPatternReversed =
+      /<meta[^>]*content=["']([^"']+)["'][^>]*(?:property|name)=["'](?:product:price:amount|og:price:amount)["']/i;
+    const matchReversed = html.match(metaPatternReversed);
+    if (matchReversed) {
+      const num = parseFloat(matchReversed[1]);
+      if (!isNaN(num) && num > 0) return num;
+    }
+
+    return null;
+  }
+
   // Step 1: Extract the first URL's price directly from the loaded page's
   // DOM — this avoids an extra network request since we navigated here.
+  // Reuses the same HTML-string extraction as step 2 (via outerHTML) so
+  // this path and the fetched-HTML path never diverge in what they find.
   if (urls.length > 0) {
     const firstUrl = urls[0];
     try {
       const currentPath = window.location.pathname;
       const targetPath = new URL(firstUrl).pathname;
       if (currentPath === targetPath) {
-        const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-        for (const script of Array.from(scripts)) {
-          try {
-            const data = JSON.parse(script.textContent ?? '');
-            if (data?.['@type'] === 'Product' && data?.offers) {
-              const offers = Array.isArray(data.offers) ? data.offers[0] : data.offers;
-              const raw = offers?.lowPrice ?? offers?.price;
-              if (raw !== undefined && raw !== null) {
-                const num = typeof raw === 'number' ? raw : parseFloat(String(raw));
-                if (!isNaN(num) && num > 0) {
-                  results[firstUrl] = num;
-                  break;
-                }
-              }
-            }
-          } catch {
-            // skip
-          }
+        const price = extractPriceFromHtml(document.documentElement.outerHTML);
+        if (price !== null) {
+          results[firstUrl] = price;
         }
       }
     } catch {
@@ -417,7 +550,7 @@ async function injectedFetchAndParsePrices(urls: string[]): Promise<Record<strin
           if (!resp.ok) return { url, price: null as number | null };
           const html = await resp.text();
           if (html.length < 500) return { url, price: null as number | null };
-          return { url, price: extractJsonLdPrice(html) };
+          return { url, price: extractPriceFromHtml(html) };
         } catch {
           return { url, price: null as number | null };
         }
